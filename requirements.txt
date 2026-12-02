@@ -1,0 +1,3 @@
+PySide6>=6.6
+av>=12
+yt-dlp[default]
