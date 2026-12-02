@@ -1,3 +1,7 @@
+# Disclaimer
+
+This app is built for myself and myself only. It's free for anyone to use or modify for their own need following GNU General Public Licence. But I don't intend to accept any pull request or bug report.
+
 # Loop
 
 A stripped-down movie player for day-to-day animation review.
