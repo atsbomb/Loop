@@ -54,6 +54,10 @@ AUDIO_SCRUB_DELAY = 0.6  # a clip opened while scrubbing starts decoding its aud
 SCRUB_NEAR = 48        # while scrubbing, a not-yet-decoded frame is stood in for by a cached one this close
 HOLD_TIMEOUT = 1.0     # seconds to wait for a preloaded next clip before falling back to a normal load
 AHEAD = 12             # frames the decoder keeps ready beyond the display position
+PLAY_BUFFER = 6        # frames that must be decoded after the current one before the clock starts
+PLAY_START_TIMEOUT = 2.0   # ...but never wait longer than this (s)
+PREFETCH_FRAMES = 30   # while stopped, the decoder reads this many frames ahead of the current one
+PREFETCH_BYTES = 160 * 1024 * 1024   # ...as long as that stays within this much memory
 REV_BLOCK = 32         # reverse playback: frames decoded per block (seek, then decode forward)
 REV_AHEAD = 24         # reverse playback: frames kept decoded below the display position
 STILL_PREROLL = 24     # frames converted & cached before a seek target
@@ -348,7 +352,11 @@ class _Decoder(threading.Thread):
         self._start_s = 0.0
         self._iter = None
         self._iter_next = -1
+        self._walk0 = None         # first frame decoded since the last seek (how far this walk has gone)
+        self._kf = None            # sorted frame indices of the file's keyframes (None until indexed)
+        self._kf_gen = 0
         self._stream = None
+        self._pf = None            # idle read-ahead state (see _still / _prefetch_step)
         self._audio = None
         self._cs = {}
 
@@ -377,11 +385,15 @@ class _Decoder(threading.Thread):
             if cmd is None:
                 if self._stream is not None:
                     self._safe(self._stream_step)
+                elif self._pf is not None:
+                    self._safe(self._prefetch_step)
                 else:
                     self._wake.wait(0.05)
                     self._wake.clear()
                 continue
             kind = cmd[0]
+            if kind != "still":
+                self._pf = None
             if kind == "open":
                 self._stream = None
                 self._safe(self._open, cmd[1], cmd[2], cmd[3] if len(cmd) > 3 else 0.0)
@@ -391,7 +403,8 @@ class _Decoder(threading.Thread):
                 self._close()
             elif kind == "still":
                 self._stream = None
-                self._safe(self._ensure, cmd[1], cmd[2] if len(cmd) > 2 else STILL_PREROLL)
+                self._pf = None
+                self._safe(self._still, cmd[1], cmd[2] if len(cmd) > 2 else STILL_PREROLL)
             elif kind == "stream":
                 start, a, b, loop = cmd[1:5]
                 rev = len(cmd) > 5 and bool(cmd[5])
@@ -409,6 +422,7 @@ class _Decoder(threading.Thread):
 
     # ---- open / close ----------------------------------------------------
     def _close(self):
+        self._kf_gen += 1
         if self._audio is not None:
             self._audio.cancelled = True
             self._audio = None
@@ -435,6 +449,7 @@ class _Decoder(threading.Thread):
         self._c, self._vs, self._tb = c, vs, vs.time_base
         self._start_s, self.fps, self.nframes = start_s, fps, n
         self._iter, self._iter_next = None, -1
+        self._index_keyframes(path, vs.index, fps, start_s)
         loader = None
         if has_audio:
             loader = _AudioLoader(path, start_s, audio_delay)
@@ -444,6 +459,42 @@ class _Decoder(threading.Thread):
         self.events.put(("opened", gen, dict(path=path, fps=fps, nframes=n, par=par,
                                              width=cc.width, height=cc.height, audio=loader,
                                              start_s=start_s, has_audio=has_audio)))
+
+    def _index_keyframes(self, path, stream_index, fps, start_s):
+        """Background scan of the packet headers (no decoding) for the frame indices of the keyframes.
+        Knowing them lets the decoder tell whether it may carry on from where it stopped (the target is in
+        the same group of pictures) or has to seek."""
+        self._kf = None
+        self._kf_gen += 1
+        gen = self._kf_gen
+
+        def work():
+            c = None
+            try:
+                c = av.open(path)
+                vs = c.streams[stream_index]
+                tb, kfs = vs.time_base, []
+                for pkt in c.demux(vs):
+                    if self._kf_gen != gen or self._quit:
+                        return
+                    if pkt.is_keyframe and pkt.pts is not None:
+                        kfs.append(max(0, int(round((float(pkt.pts * tb) - start_s) * fps))))
+                if self._kf_gen == gen:
+                    self._kf = sorted(set(kfs))
+            except Exception:
+                pass
+            finally:
+                if c is not None:
+                    c.close()
+
+        threading.Thread(target=work, daemon=True, name="loop-kfindex").start()
+
+    def _keyframe_before(self, idx):
+        kf = self._kf
+        if not kf:
+            return None
+        i = bisect.bisect_right(kf, idx) - 1
+        return kf[i] if i >= 0 else 0
 
     # ---- frame production -------------------------------------------------
     def _frames(self):
@@ -464,7 +515,11 @@ class _Decoder(threading.Thread):
                 yield fidx, f
 
     def _open_iter(self, idx):
-        t = max(idx - 0.5, 0.0) / self.fps + self._start_s
+        # Seek (backwards) to the keyframe at or before the target. Aim half a frame before the target,
+        # except when the target is a keyframe itself: then half a frame after, else the seek would land
+        # in the previous group of pictures and decode a whole extra one.
+        after = self._kf is not None and self._keyframe_before(idx) == idx
+        t = max(idx + (0.5 if after else -0.5), 0.0) / self.fps + self._start_s
         try:
             self._c.seek(int(t / self._tb), stream=self._vs, backward=True, any_frame=False)
         except av.error.FFmpegError:
@@ -472,22 +527,61 @@ class _Decoder(threading.Thread):
         self._vs.codec_context.flush_buffers()
         self._iter = self._frames()
         self._iter_next = -1
+        self._walk0 = None
 
     def _convert(self, f) -> QImage:
         return _frame_to_qimage(f, self._cs)
 
-    def _ensure(self, idx, preroll):
+    def _still(self, idx, preroll):
+        """Decode one frame for display; then, while nothing else is asked of us, read on a little
+        (see _prefetch_step) so that pressing Play finds the following frames ready."""
+        img = self._ensure(idx, preroll)
+        if PREFETCH_FRAMES > 0 and img is not None and not self._pending():
+            n = max(4, min(PREFETCH_FRAMES, PREFETCH_BYTES // max(img.sizeInBytes(), 1)))
+            self._pf = dict(next=idx + 1, last=min(idx + n, self.nframes - 1), first=True)
+
+    def _prefetch_step(self):
+        """Idle read-ahead: one frame per call, so a new command is never kept waiting."""
+        s = self._pf
+        if s["next"] > min(s["last"], self.nframes - 1):
+            self._pf = None
+            return
+        # the first call also parks the decoder right behind the current frame (force), so that playback
+        # continues sequentially instead of seeking back to a keyframe and decoding a whole GOP
+        img = self._ensure(s["next"], 0, force=s["first"])
+        s["first"] = False
+        if img is None:
+            if not self._pending():
+                self._pf = None
+            return
+        s["next"] += 1
+
+    def _ensure(self, idx, preroll, force=False):
         """Make sure frame `idx` is in the cache. Returns the image, or None if aborted."""
         idx = max(0, min(idx, self.nframes - 1))
         img = self.cache.get(idx)
-        if img is not None and (preroll == 0 or idx == 0 or self.cache.get(idx - 1) is not None):
+        if not force and img is not None and (preroll == 0 or idx == 0 or self.cache.get(idx - 1) is not None):
             return img
-        reuse = self._iter is not None and 0 <= self._iter_next <= idx <= self._iter_next + MAX_SKIP
+        # Carry on decoding forward instead of seeking back when that is no more work: when the target is
+        # in the same group of pictures as the decoder's position (a walk aborted by a newer command is
+        # resumed, not redone), else - without a keyframe index - when the gap is small.
+        reuse = False
+        if self._iter is not None and 0 <= self._iter_next <= idx:
+            kf = self._keyframe_before(idx)
+            if idx <= self._iter_next + MAX_SKIP:
+                reuse = True                    # close: simply decode on (also across a keyframe)
+            elif kf is not None:
+                reuse = kf <= self._iter_next - 1
+            else:
+                walked = (self._iter_next - self._walk0) if self._walk0 is not None else 0
+                reuse = idx <= self._iter_next + walked
         if not reuse:
             self._open_iter(idx)
         min_conv = idx - preroll
         last = None
         for fidx, f in self._iter:
+            if self._walk0 is None:
+                self._walk0 = fidx
             self._iter_next = fidx + 1
             last = (fidx, f)
             if self._pending():
@@ -1156,6 +1250,7 @@ class Player(QObject):
             self._slot.loader.go.set()
         self._playing = True
         self._await_first = True
+        self._play_t0 = time.monotonic()
         self._stalled = False
         self._dec.disp_seq = 0
         self._dec.command(("stream", start, self._a, self._b, self._loop and not self._rev, self._rev))
@@ -1252,6 +1347,14 @@ class Player(QObject):
             if img is None:
                 return
             self._show(self._start, img)
+            # Do not start the clock before the frames that follow are decoded: with the clock running
+            # and the decoder still seeking, the picture would stall and then jump ahead to catch up.
+            a, b = resolve_range(self._a, self._b, n)
+            d = -1 if self._rev else 1
+            need = min(PLAY_BUFFER, (self._start - a) if self._rev else (b - self._start))
+            if (any(self._cache.get(self._start + d * i) is None for i in range(1, need + 1))
+                    and time.monotonic() - self._play_t0 < PLAY_START_TIMEOUT):
+                return
             self._await_first = False
             self._wall0 = time.monotonic()
             self._audio_start()

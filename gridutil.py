@@ -149,16 +149,3 @@ def in_cap(x, line_x, start):
         return line_x - HANDLE_W - 2 <= x <= line_x + 3
     return line_x - 3 <= x <= line_x + HANDLE_W + 2
 
-
-# ---- frame grid (frames mode) -------------------------------------------------------------
-# (major, minor) in whole frames: every major holds a whole number of minors, both are round numbers.
-FRAME_LADDER = [(5, 1), (10, 2), (20, 5), (50, 10), (100, 20), (200, 50), (500, 100), (1000, 200),
-                (2000, 500), (5000, 1000), (10000, 2000), (20000, 5000), (50000, 10000)]
-
-
-def frame_grid(px_per_frame: float):
-    """(major, minor) in frames: the smallest ladder row whose major spacing is >= MAJOR_MIN_PX."""
-    for major, minor in FRAME_LADDER:
-        if major * px_per_frame >= MAJOR_MIN_PX:
-            return major, minor
-    return FRAME_LADDER[-1]

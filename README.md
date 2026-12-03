@@ -1,7 +1,3 @@
-# Disclaimer
-
-This app is built for myself and myself only. It's free for anyone to use or modify for their own need following GNU General Public Licence. But I don't intend to accept any pull request or bug report.
-
 # Loop
 
 A stripped-down movie player for day-to-day animation review.
@@ -178,14 +174,13 @@ The `fr` / `sec` button switches everything on both timelines that shows a time 
 (the choice is remembered): the labels under the grid, the global timeline's grid legend and the box on the
 red playhead (a frame number, or seconds with two decimals).
 
-In **frames mode** the grid lines sit on exact multiples of a round frame count, so the numbers are always
-regular (`0, 50, 100, 150 ...`), from this ladder of (major / minor) frames: 5/1, 10/2, 20/5, 50/10, 100/20,
-200/50, 500/100, 1000/200 ... The smallest row with at least 90 px between major lines is used, and the legend
-says which (`grid: major 50f · minor 10f`). On the **global** timeline frames are counted at the first clip's frame
-rate, which is also the rate an export uses, so a frame number there is the frame of the exported movie. When
-the clips have different frame rates the legend adds that rate (`@ 25 fps`) and the lines stay evenly
-spaced in time. On the **local** timeline frames are the clip's own, and a tick for every single frame is drawn
-once they are 5 px apart. In **seconds mode** the lines follow the seconds ladder described above.
+The grid lines themselves are always on round seconds (see the ladder above), whichever unit is shown; the
+unit only changes what is written on them. In **frames mode** every labeled line carries the true frame number
+at that point. On the **local** timeline that is time x the clip's own frame rate. On the **global** timeline it is
+the sequence frame count with every clip counted at its own frame rate, so with mixed frame rates the numbers
+are not round or evenly spaced (for example 0, 125, 250, 390 ...) but each one is the real frame there. The
+legend above the global timeline always states the line spacing in seconds. The local timeline shows the clip's
+frame rate above it, at the right (`30 fps`).
 
 In both timelines the labeled (major) grid lines run the full height of the footer in near-black, with the
 label to their right, and the minor ticks are short and grey, so the two are easy to tell apart. The start / end caps are triangles whose tip points outwards (left of the start line, right of the end line).
@@ -207,6 +202,25 @@ one clip back into the previous one is gapless (the previous clip is prepared wh
 There is no sound while playing backwards. Pausing in the middle of a backwards run and pressing Play
 continues backwards; switching to another mode while playing backwards pauses it. The turn-around
 frames are not doubled.
+
+## Starting playback without a stall
+
+Pressing Play right after landing on a frame used to be able to freeze the picture for a moment and then
+jump ahead. The cause: the clock started as soon as the frame on screen existed, while the decoder still had
+to get to the frames after it (long-GOP files must be decoded from the previous keyframe), so the picture
+had to catch up with the clock. Now:
+
+* the clock starts only once the next few frames after the current one are decoded (`PLAY_BUFFER`, with a
+  2 s safety timeout), so the picture never leaps;
+* whenever you land on a frame, the decoder uses its idle time to read on (about a second of frames, within
+  `PREFETCH_BYTES`) and to park itself right behind that frame, so Play finds the following frames ready;
+* the decoder keeps an index of the file's keyframes (read from the packet headers on a background thread,
+  without decoding) and uses it to carry on decoding from where it stopped, instead of seeking back and
+  decoding a whole group of pictures again. An aborted decode (you pressed Space or kept dragging) is
+  resumed, not restarted, and a seek that targets a keyframe itself no longer lands one group too early.
+
+If you press Space within a fraction of a second of landing, the exact frame may still be being decoded; the
+player then waits for it (the proxy picture stays up) and starts from the right frame without jumping.
 
 ## How playback works
 
@@ -233,3 +247,10 @@ native player dependency.
 * Decoding is software (multi-threaded FFmpeg). Hardware decode is not used.
 * YUV to RGB conversion uses BT.709 for HD and BT.601 for SD when the file does not
   say which. Playback speed is paced by the clip's average frame rate.
+
+## Dark / light theme
+
+View > Dark Theme (Ctrl+Shift+D) switches the whole UI between the light and the dark theme; the choice is remembered
+between runs. Colors are defined in `theme.py` (the application palette, and the colors of the hand-painted
+timelines and icons), so adjusting either theme is a matter of editing the `LIGHT` / `DARK` tables there.
+The menu bar takes the window background color of the active theme, so it blends into the UI.

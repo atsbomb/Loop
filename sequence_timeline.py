@@ -7,8 +7,9 @@ sequence; the scrub jumps across clip boundaries.
 The timeline also draws the *play range* (two vertical lines set with I and O);
 playback is restricted to that region.
 """
+import theme
 from gridutil import (TL_FOOT, TL_HEIGHT, TL_MARGIN, TL_TOP, TL_TRACK, draw_playhead, draw_range_cap,
-                      fmt_interval, frame_grid, in_cap, playhead_box, time_grid)
+                      fmt_interval, in_cap, playhead_box, time_grid)
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
@@ -112,25 +113,20 @@ class SequenceTimeline(QWidget):
         self.unit_frames = bool(on)
         self.update()
 
-    def _ref_fps(self):
-        """Frame rate of the sequence's frame numbers: the first clip's (the rate an export uses)."""
-        return next((it["fps"] for it in self._items if it["fps"]), DEFAULT_FPS)
+    def _frame_at(self, t):
+        """True sequence frame number at global time t: every clip counted at its own frame rate."""
+        n = 0
+        for i, it in enumerate(self._items):
+            ln = self._len(it)
+            if t < self._starts[i] + ln - 1e-9 or i == len(self._items) - 1:
+                return n + int(round(max(t - self._starts[i], 0.0) * (it["fps"] or DEFAULT_FPS)))
+            n += self._frames(it)
+        return int(round(t * DEFAULT_FPS))
 
     def _grid(self):
-        """(major, minor, minor_frames, legend): grid spacing in seconds, the minor spacing in whole
-        frames (frames mode, else None) and the legend text.
-
-        Frames mode puts the lines at exact multiples of the frame ladder (50 / 10 frames ...) at the
-        reference frame rate, so the numbers are regular whatever the clips' own frame rates are."""
-        pps = self._tw() / self._T()
-        if self.unit_frames:
-            ref = self._ref_fps()
-            mf, nf = frame_grid(pps / ref)
-            mixed = any(it["fps"] and abs(it["fps"] - ref) > 1e-3 for it in self._items)
-            legend = f"grid: major {mf}f \u00b7 minor {nf}f" + (f"  @ {ref:g} fps" if mixed else "")
-            return mf / ref, nf / ref, nf, legend
-        major, minor = time_grid(pps)
-        return major, minor, None, f"grid: major {fmt_interval(major)} \u00b7 minor {fmt_interval(minor)}"
+        """(major, minor, legend): grid spacing in seconds, the same in seconds and in frames mode."""
+        major, minor = time_grid(self._tw() / self._T())
+        return major, minor, f"grid: major {fmt_interval(major)} \u00b7 minor {fmt_interval(minor)}"
 
     def global_frame(self):
         """Current playhead position on the whole sequence, in frames."""
@@ -185,7 +181,7 @@ class SequenceTimeline(QWidget):
     def _draw_foot(self, p, bot, total, fm):
         """Grid under the bar: short, grey minor ticks; major lines run the full height of the
         footer in near-black, with their label to the right."""
-        major, minor, nf, _ = self._grid()
+        major, minor, _ = self._grid()
         n_minor = int(round(major / minor))
         foot = TL_FOOT - 1
         k = 0
@@ -193,16 +189,16 @@ class SequenceTimeline(QWidget):
             t = k * minor
             x = self._x(t)
             if k % n_minor == 0:
-                p.setPen(QPen(QColor("#1c1c1c"), 1))
+                p.setPen(QPen(theme.col("grid_major"), 1))
                 p.drawLine(QPointF(x, bot), QPointF(x, bot + foot))
-                if nf:
-                    label = str(k * nf)                       # exact frame number of this line
+                if self.unit_frames:
+                    label = str(self._frame_at(t))            # true frame number at this line
                 else:
                     label = f"{int(t // 60)}:{t % 60:04.1f}" if major < 1 else f"{int(t // 60)}:{int(round(t % 60)):02d}"
                 if x + 3 + fm.horizontalAdvance(label) <= self.width() - 1:
                     p.drawText(QPointF(x + 3, bot + 14), label)
             else:
-                p.setPen(QPen(QColor("#767676"), 1))
+                p.setPen(QPen(theme.col("grid_minor"), 1))
                 p.drawLine(QPointF(x, bot), QPointF(x, bot + 5))
             k += 1
 
@@ -210,22 +206,21 @@ class SequenceTimeline(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, False)
         w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor("#e2e2e2"))
+        p.fillRect(self.rect(), theme.col("tl_bg"))
         top, bot = TL_TOP, TL_TOP + TL_TRACK
-        p.fillRect(QRectF(self.M, top, self._tw(), bot - top), QColor("#fafafa"))
+        p.fillRect(QRectF(self.M, top, self._tw(), bot - top), theme.col("track"))
         small = QFont(self.font().family(), 8)
         p.setFont(small)
         fm = QFontMetrics(small)
         empty = not self._items or self._total <= 0
-        major, minor, nf, legend = self._grid()
+        major, minor, legend = self._grid()
 
         # playhead box first (its position decides where the legend can go)
         box = text = px = None
         if not empty and 0 <= self._cur < len(self._items):
             it = self._items[self._cur]
             px = self._x(self._starts[self._cur] + min(self._local, self._len(it)))
-            text = (str(int(round(self.global_time() * self._ref_fps()))) if self.unit_frames
-                    else f"{self.global_time():.2f}s")
+            text = str(self.global_frame()) if self.unit_frames else f"{self.global_time():.2f}s"
             box = playhead_box(px, text, w, small)
 
         # legend in the strip above the bar: what the major / minor grid lines mean
@@ -233,13 +228,13 @@ class SequenceTimeline(QWidget):
         lx = w - self.M - lw
         if box is not None and box.right() + 6 > lx and box.left() - 6 < lx + lw:
             lx = self.M                                   # playhead is at the right end: legend to the left
-        p.setPen(QColor("#777777"))
+        p.setPen(theme.col("legend"))
         p.drawText(QPointF(lx, top - 5), legend)
 
         if empty:
             # default empty bar: 200 frames at 24 fps, no clips
             r = QRectF(self.M + 0.5, top, self._tw() - 1.0, bot - top)
-            p.fillRect(r, QColor("#cfcfcf"))
+            p.fillRect(r, theme.col("track_empty"))
             p.setPen(QPen(QColor(0, 0, 0, 90), 1))
             p.setBrush(Qt.NoBrush)
             p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
@@ -258,12 +253,12 @@ class SequenceTimeline(QWidget):
             if not it["known"] and it["exists"]:
                 p.fillRect(r, QBrush(QColor(255, 255, 255, 90), Qt.BDiagPattern))
             ed = i == self._edit
-            p.setPen(QPen(QColor("#0a3d91") if ed else QColor(0, 0, 0, 150), 2 if ed else 1))
+            p.setPen(QPen(theme.col("edit_outline") if ed else theme.col("clip_outline"), 2 if ed else 1))
             p.setBrush(Qt.NoBrush)
             p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
 
         # major grid lines across the bar too, so a length can be measured by counting them
-        p.setPen(QColor(255, 255, 255, 130))
+        p.setPen(theme.col("bar_line_global"))
         k = 1
         while k * major < self._total - 1e-6:
             x = self._x(k * major)
@@ -289,7 +284,7 @@ class SequenceTimeline(QWidget):
             fps = it["fps"]
             if pps / fps < FRAME_TICK_PX:
                 continue
-            p.setPen(QColor(120, 120, 120))
+            p.setPen(theme.col("tick_frame"))
             for k in range(1, int(round(it["length"] * fps))):
                 x = self._x(self._starts[i] + k / fps)
                 p.drawLine(QPointF(x, bot), QPointF(x, bot + 2))
@@ -297,11 +292,11 @@ class SequenceTimeline(QWidget):
         # play range: dim everything outside it; the start / end caps are always drawn (at the ends of
         # the bar while no range is set) so they can always be grabbed
         xs, xe = self._range_x()
-        dim = QColor(238, 238, 238, 125)
+        dim = theme.col("dim")
         p.fillRect(QRectF(self.M, top, max(xs - self.M, 0), bot - top), dim)
         p.fillRect(QRectF(xe, top, max(self.M + self._tw() - xe, 0), bot - top), dim)
-        draw_range_cap(p, xs, top, bot, True, "#e08a00")
-        draw_range_cap(p, xe, top, bot, False, "#e08a00")
+        draw_range_cap(p, xs, top, bot, True, theme.col("cap_range"))
+        draw_range_cap(p, xe, top, bot, False, theme.col("cap_range"))
 
         # playhead: red line with a box showing the current (sequence) frame
         if box is not None:

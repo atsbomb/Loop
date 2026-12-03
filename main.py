@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QMenuBar, QMessageBox, QProgressDialog, QPushButton, QVBoxLayout, QWidget,
 )
 
+import theme
 from session import Clip, Session
 from sequence_timeline import SequenceTimeline
 
@@ -20,11 +21,9 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("Loop needs PyAV:  pip install av")
 
-ICON_COLOR = QColor(30, 30, 30)
-
-
 def make_icon(kind: str) -> QIcon:
-    """Dark transport icons drawn by hand, so they look the same in every widget style."""
+    """Transport icons drawn by hand (in the theme's icon color), so they look the same in every widget style."""
+    ICON_COLOR = theme.col("icon")
     S = 48
     pm = QPixmap(S, S)
     pm.fill(Qt.transparent)
@@ -90,27 +89,11 @@ MOVIE_FILTER = ("Movies (*.mov *.mp4 *.m4v *.mkv *.avi *.webm *.mxf *.mpg *.mpeg
                 "*.ogv *.gif *.exr *.png *.jpg);;All files (*)")
 
 
-def apply_classic_theme(app: QApplication):
-    """Plain light 'classic KDE' look: flat Windows-style widgets, grey window, blue selection."""
+def apply_theme(app: QApplication, name: str):
+    """Flat 'classic' widget style with the light or the dark palette."""
     from PySide6.QtWidgets import QStyleFactory
     app.setStyle("Windows" if "Windows" in QStyleFactory.keys() else "Fusion")
-    p = QPalette()
-    c = QColor
-    p.setColor(QPalette.Window, c(238, 238, 238))
-    p.setColor(QPalette.WindowText, c(0, 0, 0))
-    p.setColor(QPalette.Base, c(255, 255, 255))
-    p.setColor(QPalette.AlternateBase, c(245, 245, 245))
-    p.setColor(QPalette.Text, c(0, 0, 0))
-    p.setColor(QPalette.Button, c(222, 222, 222))
-    p.setColor(QPalette.ButtonText, c(0, 0, 0))
-    p.setColor(QPalette.Highlight, c(103, 141, 178))
-    p.setColor(QPalette.HighlightedText, c(255, 255, 255))
-    p.setColor(QPalette.ToolTipBase, c(255, 255, 220))
-    p.setColor(QPalette.ToolTipText, c(0, 0, 0))
-    p.setColor(QPalette.Disabled, QPalette.Text, c(140, 140, 140))
-    p.setColor(QPalette.Disabled, QPalette.ButtonText, c(140, 140, 140))
-    p.setColor(QPalette.Disabled, QPalette.WindowText, c(140, 140, 140))
-    app.setPalette(p)
+    app.setPalette(theme.palette(name))
 
 
 class _ExportThread(QThread):
@@ -185,7 +168,9 @@ class MainWindow(QMainWindow):
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.NoFocus)
             b.clicked.connect(slot)
+            self._icon_buttons.append((b, icon))
             return b
+        self._icon_buttons = []
         self._icon_play, self._icon_pause = make_icon("play"), make_icon("pause")
         self.play_btn = btn("play", "Play/Pause (Space)", self.toggle_play)
         bar_host = QWidget()
@@ -232,6 +217,7 @@ class MainWindow(QMainWindow):
         rl.addWidget(self._menubar, 0, Qt.AlignVCenter)
         rl.addWidget(bar_host, 1)
         self.setMenuWidget(row)
+        self._style_menubar()
 
         self.timeline.scrubStarted.connect(self._scrub_start)
         self.timeline.scrubbed.connect(self._scrub)
@@ -279,6 +265,34 @@ class MainWindow(QMainWindow):
         self.addAction(a)
         return a
 
+    def _style_menubar(self):
+        """The menu bar takes the UI's background color (it used to be a shade of its own), in either theme."""
+        pal = QApplication.palette()
+        bg, fg = pal.window().color().name(), pal.windowText().color().name()
+        hl, hlt = pal.highlight().color().name(), pal.highlightedText().color().name()
+        self._menubar.setStyleSheet(
+            f"QMenuBar {{ background-color: {bg}; color: {fg}; border: none; }}"
+            f"QMenuBar::item {{ background: transparent; padding: 4px 8px; }}"
+            f"QMenuBar::item:selected, QMenuBar::item:pressed {{ background-color: {hl}; color: {hlt}; }}")
+
+    def _set_dark(self, on):
+        """View > Dark Theme: switch the whole UI between the dark and the light theme."""
+        n = "dark" if on else "light"
+        theme.set_theme(n)
+        self.settings.setValue("theme", n)
+        apply_theme(QApplication.instance(), n)
+        self._style_menubar()
+        for b, kind in self._icon_buttons:
+            if b not in (self.play_btn, self.loop_btn, self.unit_btn):
+                b.setIcon(make_icon(kind))
+        self._icon_play, self._icon_pause = make_icon("play"), make_icon("pause")
+        self.play_btn.setIcon(self._icon_pause if self.player.playing else self._icon_play)
+        self._show_loop_mode()
+        self._show_unit()
+        self.seq.update()
+        self.timeline.update()
+        self.video.update()
+
     def _build_menus(self):
         m = self._menubar.addMenu("&File")
         self._act(m, "New Session", self.new_session, "Ctrl+N")
@@ -323,6 +337,15 @@ class MainWindow(QMainWindow):
         self._act(m, "Shrink Play Range by 0.5 s Each Side", lambda: self.range_nudge(-1), "Ctrl+Shift+Down")
         m.addSeparator()
         self._act(m, "Mute", self.toggle_mute, "M")
+
+        m = self._menubar.addMenu("&View")
+        self.dark_action = QAction("Dark Theme", self)
+        self.dark_action.setCheckable(True)
+        self.dark_action.setChecked(theme.name == "dark")
+        self.dark_action.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        self.dark_action.toggled.connect(self._set_dark)
+        m.addAction(self.dark_action)
+        self.addAction(self.dark_action)
 
     # ================================================================ helpers
     def current_clip(self):
@@ -1301,7 +1324,8 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Loop")
-    apply_classic_theme(app)
+    theme.set_theme(str(QSettings("Loop", "Loop").value("theme", "light")))
+    apply_theme(app, theme.name)
     win = MainWindow(sys.argv[1:])
     win.show()
     return app.exec()
