@@ -244,6 +244,11 @@ native player dependency.
 * Audio is decoded in the background and kept in sync with the picture, including
   across loops and seeks. It is muted at speeds other than 1x. Set `LOOP_NO_AUDIO=1`
   to disable audio output entirely (e.g. on a machine without a sound device).
+  All audio-device work (creating/starting the output, writing samples, volume) runs on a
+  dedicated audio thread, so a slow sound device (Bluetooth, USB DAC waking up, first use of
+  the multimedia backend) can never delay the picture or the time bar: playback starts at
+  once and the sound joins in, at the right position, as soon as the device is ready. Set
+  `LOOP_AUDIO_DEBUG=1` to print the audio-device timings to the console.
 * Decoding is software (multi-threaded FFmpeg). Hardware decode is not used.
 * YUV to RGB conversion uses BT.709 for HD and BT.601 for SD when the file does not
   say which. Playback speed is paced by the clip's average frame rate.

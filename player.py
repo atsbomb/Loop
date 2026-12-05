@@ -32,12 +32,13 @@ from __future__ import annotations
 import bisect
 import os
 import queue
+import sys
 import threading
 import time
 from collections import OrderedDict
 
 import av
-from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QWidget
 
@@ -66,6 +67,8 @@ AUDIO_RATE = 48000
 AUDIO_FRAME = 4        # bytes per sample frame (s16 stereo)
 AUDIO_LOOKAHEAD = 0.12  # seconds of audio kept queued in the sink
 AUDIO_MAX_SECONDS = 3600
+AUDIO_PREWARM_DELAY_MS = 250   # a clip with audio is loaded: open the audio device this long after (idle, off the Play path)
+AUDIO_DEBUG = bool(os.environ.get("LOOP_AUDIO_DEBUG"))   # print audio-device timings to stderr
 NEXT_CACHE_BYTES = min(CACHE_BYTES, 512 * 1024 * 1024)  # budget of the preloaded next clip
 MAX_WARM = max(0, int(os.environ.get("LOOP_WARM_CLIPS", "4")))      # clips kept open after leaving them
 WARM_CACHE_BYTES = min(CACHE_BYTES, int(os.environ.get("LOOP_WARM_MB", "192")) * 1024 * 1024)  # per parked clip
@@ -73,6 +76,11 @@ PROXY_BYTES = int(os.environ.get("LOOP_PROXY_MB", "384")) * 1024 * 1024   # 0 di
 PROXY_WIDTH = int(os.environ.get("LOOP_PROXY_WIDTH", "320"))        # width of a proxy frame in pixels
 PROXY_MAX_SAMPLES = 160   # proxy frames kept per clip, at most (fewer when the session has many clips)
 PROXY_MIN_SAMPLES = 24
+
+
+def _adbg(msg):
+    if AUDIO_DEBUG:
+        print(f"[loop-audio] {msg}", file=sys.stderr, flush=True)
 
 
 def resolve_range(a, b, n):
@@ -329,6 +337,185 @@ class _AudioLoader(threading.Thread):
             pass
         finally:
             self.done = True
+
+
+
+class _AudioWorker(QObject):
+    """Lives in its own QThread and is the only code that touches the QAudioSink.
+
+    Creating / starting a sink can block for hundreds of ms (device wake-up, Bluetooth, USB DACs, first use
+    of the multimedia backend). Done on the GUI thread that froze the picture on the first frame. Here it
+    can take as long as it likes: the picture clock never waits for it. Every chunk the GUI sends is stamped
+    with the monotonic time at which it is due; chunks already late when the device finally runs are
+    trimmed/dropped, so the sound joins in at the right position instead of lagging behind.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._sink = None
+        self._io = None
+        self._session = -1
+        self._q = []                 # [[t_due, bytes], ...]
+        self._timer = None
+
+    # ---- (all slots below run in the worker thread) -------------------------------
+    @Slot()
+    def setup(self):
+        self._timer = QTimer()          # no parent: it is created, used and destroyed in this thread only
+        self._timer.setInterval(5)
+        self._timer.timeout.connect(self._pump)
+
+    def _make_sink(self):
+        if self._sink is not None:
+            return self._sink
+        t0 = time.perf_counter()
+        dev = QMediaDevices.defaultAudioOutput()
+        if dev.isNull():
+            return None
+        fmt = QAudioFormat()
+        fmt.setSampleRate(AUDIO_RATE)
+        fmt.setChannelCount(2)
+        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        sink = QAudioSink(dev, fmt)
+        sink.setBufferSize(AUDIO_RATE * AUDIO_FRAME // 4)
+        self._sink = sink
+        _adbg(f"sink created in {(time.perf_counter() - t0) * 1000:.0f} ms (audio thread)")
+        return sink
+
+    @Slot()
+    def prewarm(self):
+        try:
+            if self._sink is not None:
+                return
+            sink = self._make_sink()
+            if sink is None:
+                return
+            t0 = time.perf_counter()
+            sink.setVolume(0.0)
+            sink.start()
+            sink.stop()
+            _adbg(f"device warm-up start/stop in {(time.perf_counter() - t0) * 1000:.0f} ms (audio thread)")
+        except Exception:
+            pass
+
+    @Slot(int, float)
+    def begin(self, session, volume):
+        self._session = session
+        self._q.clear()
+        self._io = None
+        try:
+            sink = self._make_sink()
+            if sink is None:
+                return
+            sink.setVolume(volume)
+            t0 = time.perf_counter()
+            self._io = sink.start()
+            _adbg(f"start() took {(time.perf_counter() - t0) * 1000:.0f} ms (audio thread)")
+            if self._session == session and self._timer is not None:
+                self._timer.start()
+        except Exception:
+            self._io = None
+
+    @Slot(int)
+    def end(self, session):
+        if session != self._session:
+            return                      # a newer begin() already superseded this one
+        self._session = -1
+        self._io = None
+        self._q.clear()
+        if self._timer is not None:
+            self._timer.stop()
+        try:
+            if self._sink is not None:
+                self._sink.stop()
+        except Exception:
+            pass
+
+    @Slot(float)
+    def set_volume(self, volume):
+        try:
+            if self._sink is not None:
+                self._sink.setVolume(volume)
+        except Exception:
+            pass
+
+    @Slot(int, float, object)
+    def chunk(self, session, t_due, data):
+        if session != self._session:
+            return
+        self._q.append([t_due, data])
+        self._pump()
+
+    def _pump(self):
+        if self._io is None or self._sink is None:
+            return
+        try:
+            q = self._q
+            guard = 0
+            while q and guard < 200:
+                guard += 1
+                free = self._sink.bytesFree() // AUDIO_FRAME
+                if free < 256:
+                    break
+                t_due, data = q[0]
+                lag = time.monotonic() - t_due
+                if lag > 0.03:   # already late (device was busy opening): skip the part that is in the past
+                    drop = min(len(data), int(lag * AUDIO_RATE) * AUDIO_FRAME)
+                    data = data[drop:]
+                    t_due += drop / AUDIO_FRAME / AUDIO_RATE
+                    if not data:
+                        q.pop(0)
+                        continue
+                n = min(len(data), free * AUDIO_FRAME)
+                self._io.write(data[:n])
+                if n < len(data):
+                    q[0] = [t_due + n / AUDIO_FRAME / AUDIO_RATE, data[n:]]
+                else:
+                    q.pop(0)
+        except Exception:
+            pass
+
+    @Slot()
+    def shutdown(self):
+        self.end(self._session)
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None          # destroyed here, in the audio thread
+        self._sink = None
+
+
+class _AudioLink(QObject):
+    """GUI-side handle: signals that are delivered (queued) to the _AudioWorker in its thread."""
+    prewarm = Signal()
+    begin = Signal(int, float)
+    end = Signal(int)
+    chunk = Signal(int, float, object)
+    volume = Signal(float)
+    shutdown = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.thread = QThread()
+        self.thread.setObjectName("loop-audio")
+        self.worker = _AudioWorker()
+        self.worker.moveToThread(self.thread)
+        q = Qt.QueuedConnection
+        self.prewarm.connect(self.worker.prewarm, q)
+        self.begin.connect(self.worker.begin, q)
+        self.end.connect(self.worker.end, q)
+        self.chunk.connect(self.worker.chunk, q)
+        self.volume.connect(self.worker.set_volume, q)
+        self.shutdown.connect(self.worker.shutdown, q)
+        self.thread.started.connect(self.worker.setup, q)
+        self.thread.start()
+
+    def close(self):
+        try:
+            self.shutdown.emit()
+            self.thread.quit()
+            self.thread.wait(1500)
+        except Exception:
+            pass
 
 
 # ======================================================================= decoder
@@ -923,8 +1110,9 @@ class Player(QObject):
         self._hold_t0 = None
         self.scrubbing = False   # set by the UI while the user drags a timeline
 
-        self._sink = None
-        self._io = None
+        self._alink = None         # _AudioLink (audio thread), created on first use
+        self._a_on = False         # an audio session is running
+        self._a_session = 0
         self._a_e = 0.0
 
         self._timer = QTimer(self)
@@ -1008,8 +1196,8 @@ class Player(QObject):
     @mute.setter
     def mute(self, v):
         self._mute = bool(v)
-        if self._sink is not None:
-            self._sink.setVolume(0.0 if self._mute else 1.0)
+        if self._alink is not None:
+            self._alink.volume.emit(0.0 if self._mute else 1.0)
 
     # ---- API -----------------------------------------------------------------------
     def load(self, path):
@@ -1231,6 +1419,9 @@ class Player(QObject):
     def shutdown(self):
         self._timer.stop()
         self._audio_stop()
+        if self._alink is not None:
+            self._alink.close()
+            self._alink = None
         self._proxies.quit()
         slots = [self._slot, self._other, *self._warm.values(), *self._free]
         for s in slots:
@@ -1316,7 +1507,7 @@ class Player(QObject):
         self._start = self._cur = new.start_frame()
         self._wall0 = t_b
         self._shown = -1
-        if self._io is not None:
+        if self._a_on:
             self._a_e -= seg                                   # audio timeline follows
         else:
             self._audio_start()
@@ -1357,7 +1548,7 @@ class Player(QObject):
                 return
             self._await_first = False
             self._wall0 = time.monotonic()
-            self._audio_start()
+            self._audio_start()      # asks the audio thread; never blocks the picture
 
         now = time.monotonic()
         for _ in range(3):  # a clip boundary may be crossed inside this tick
@@ -1418,6 +1609,10 @@ class Player(QObject):
                     if slot is self._slot:
                         self._cur, self._shown = 0, -1
                         self.loaded.emit()
+                        if info.get("has_audio"):
+                            # Opening the audio device can take hundreds of ms (and blocks the GUI thread):
+                            # do it now, while idle, not when the user presses Space.
+                            QTimer.singleShot(AUDIO_PREWARM_DELAY_MS, self._audio_prewarm)
                         self._load_other_if_possible()
                     else:
                         self._begin_preload(slot)
@@ -1450,34 +1645,35 @@ class Player(QObject):
         return self._slot.loader is not None or (
             self._other.spec is not None and self._other.loader is not None)
 
+    def _audio_link(self):
+        if self._alink is None:
+            self._alink = _AudioLink()
+        return self._alink
+
+    def _audio_prewarm(self):
+        """Idle-time warm-up (in the audio thread): create the sink and open/close the device once."""
+        if self._playing or self._alink is not None or not self._audio_ok() or not self._has_audio():
+            return
+        try:
+            self._audio_link().prewarm.emit()
+        except Exception:
+            pass
+
     def _audio_start(self):
         if not self._audio_ok() or not self._has_audio():
             return
         try:
-            if self._sink is None:
-                dev = QMediaDevices.defaultAudioOutput()
-                if dev.isNull():
-                    return
-                fmt = QAudioFormat()
-                fmt.setSampleRate(AUDIO_RATE)
-                fmt.setChannelCount(2)
-                fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-                sink = QAudioSink(dev, fmt)
-                sink.setBufferSize(AUDIO_RATE * AUDIO_FRAME // 4)
-                self._sink = sink
-            self._sink.setVolume(0.0 if self._mute else 1.0)
-            self._io = self._sink.start()
+            self._a_session += 1
             self._a_e = 0.0
+            self._a_on = True
+            self._audio_link().begin.emit(self._a_session, 0.0 if self._mute else 1.0)
         except Exception:
-            self._io = None
+            self._a_on = False
 
     def _audio_stop(self):
-        self._io = None
-        if self._sink is not None:
-            try:
-                self._sink.stop()
-            except Exception:
-                pass
+        if self._a_on and self._alink is not None:
+            self._alink.end.emit(self._a_session)
+        self._a_on = False
 
     def _audio_source(self, p, a, b):
         """(pcm, media_seconds, seconds_until_boundary) for frame position p, or None."""
@@ -1501,24 +1697,24 @@ class Player(QObject):
         return pcm, m / fps, (b + 1 - m) / fps
 
     def _audio_feed(self, e, a, b):
-        if self._io is None or not self._audio_ok():
+        """Cut the audio for the next ~120 ms into 20 ms chunks and hand them to the audio thread, each
+        stamped with the monotonic time it is due (never blocks)."""
+        if not self._a_on or not self._audio_ok():
             return
+        if self._a_e < e - 0.05:
+            self._a_e = e          # the GUI stalled: skip the audio that is already in the past
         la = e + AUDIO_LOOKAHEAD
         guard = 0
         while self._a_e < la and guard < 64:
             guard += 1
-            free = self._sink.bytesFree() // AUDIO_FRAME
-            if free < 256:
-                break
             src = self._audio_source(self._start + self._a_e * self.fps, a, b)
             if src is None:
                 break
             pcm, m_sec, rem = src
-            n = int(min(0.02, rem, la - self._a_e + 0.02) * AUDIO_RATE)
-            n = max(1, min(n, free))
-            s = int(round(m_sec * AUDIO_RATE))
-            data = bytes(pcm[s * AUDIO_FRAME:(s + n) * AUDIO_FRAME])
+            n = max(1, int(min(0.02, rem, la - self._a_e + 0.02) * AUDIO_RATE))
+            st = int(round(m_sec * AUDIO_RATE))
+            data = bytes(pcm[st * AUDIO_FRAME:(st + n) * AUDIO_FRAME])
             if len(data) < n * AUDIO_FRAME:
                 data += bytes(n * AUDIO_FRAME - len(data))
-            self._io.write(data)
+            self._alink.chunk.emit(self._a_session, self._wall0 + self._a_e, data)
             self._a_e += n / AUDIO_RATE
